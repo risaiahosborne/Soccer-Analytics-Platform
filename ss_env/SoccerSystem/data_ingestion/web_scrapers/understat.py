@@ -42,10 +42,9 @@ twice in the full payload (once for each side), so we emit two XGRecord
 rows per match — one per team — which is exactly what the schema intends.
 
 Linking to canonical matches:
-    We look up the canonical match by team canonical_id + date (±12 h window)
-    using the same approach as the odds ingestors. Matches for the requested
-    league/season must already be ingested via football-data CSV before
-    running this ingestor.
+    Matches for the requested league/season must already be ingested.
+    A history row is linked only when its competition, season, team side,
+    and kickoff identify one canonical match.
 """
 
 from __future__ import annotations
@@ -53,6 +52,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -71,6 +71,14 @@ LEAGUE_SLUGS: dict[str, str] = {
     "Serie_A": "Serie_A",
     "Ligue_1": "Ligue_1",
     "RFPL": "RFPL",
+}
+LEAGUE_COMPETITIONS = {
+    "EPL": "Premier League",
+    "La_liga": "La Liga",
+    "Bundesliga": "Bundesliga",
+    "Serie_A": "Serie A",
+    "Ligue_1": "Ligue 1",
+    "RFPL": "Russian Premier League",
 }
 
 
@@ -294,12 +302,7 @@ class UnderstatIngestor(Ingestor):
         team_name: str,
         entry: dict,
     ) -> str | None:
-        """
-        Find the canonical match ID for a history entry.
-
-        Strategy: query DuckDB for a match involving this team within
-        a ±12-hour window of the Understat kickoff timestamp.
-        """
+        """Return a match only when this league, season, side, and time are unique."""
         date_str: str = entry.get("date", "")
         if not date_str:
             logger.warning(
@@ -309,9 +312,9 @@ class UnderstatIngestor(Ingestor):
 
         try:
             kickoff_naive = datetime.strptime(date_str, "%Y-%m-%d %H:%M:%S")
-            # Understat dates are in UK local time (Europe/London).
-            # For simplicity treat as UTC — the ±12 h window absorbs the offset.
-            kickoff_utc = kickoff_naive.replace(tzinfo=timezone.utc)
+            kickoff_utc = kickoff_naive.replace(
+                tzinfo=ZoneInfo("Europe/London")
+            ).astimezone(timezone.utc)
         except ValueError:
             logger.warning(
                 "Could not parse date '%s' for team '%s', skipping",
@@ -320,38 +323,78 @@ class UnderstatIngestor(Ingestor):
             )
             return None
 
-        window_start = kickoff_utc - timedelta(hours=12)
-        window_end = kickoff_utc + timedelta(hours=12)
-
-        con = self.store.conn
-        result = con.execute(
-            """
-            SELECT canonical_id
-            FROM matches
-            WHERE
-                (home_team_canonical_id = ? OR away_team_canonical_id = ?)
-                AND kickoff_utc BETWEEN ? AND ?
-            LIMIT 1
-            """,
-            [
-                team_canonical_id,
-                team_canonical_id,
-                window_start.isoformat(),
-                window_end.isoformat(),
-            ],
-        ).fetchone()
-
-        if result is None:
+        side = entry.get("h_a")
+        if side not in {"h", "a"}:
             logger.warning(
-                "No canonical match found for team '%s' (canonical_id=%s) "
-                "around %s — ingest matches first.",
+                "History entry for '%s' has no valid home/away side; skipping",
                 team_name,
-                team_canonical_id,
-                date_str,
             )
             return None
 
-        return result[0]
+        season = f"{self.season_start_year}/{self.season_start_year + 1}"
+        competition = LEAGUE_COMPETITIONS[self.league]
+        team_column = "home_team_canonical_id" if side == "h" else "away_team_canonical_id"
+        window_start = kickoff_utc - timedelta(minutes=90)
+        window_end = kickoff_utc + timedelta(minutes=90)
+        candidates = self.store.conn.execute(
+            f"""
+            SELECT DISTINCT canonical_id
+            FROM matches
+            WHERE competition = ?
+              AND season = ?
+              AND {team_column} = ?
+              AND kickoff_utc BETWEEN ? AND ?
+              AND canonical_id IS NOT NULL
+            """,
+            [
+                competition,
+                season,
+                team_canonical_id,
+                window_start.replace(tzinfo=None),
+                window_end.replace(tzinfo=None),
+            ],
+        ).fetchall()
+        canonical_ids = {row[0] for row in candidates}
+
+        if len(canonical_ids) != 1:
+            logger.warning(
+                "Expected one canonical match for team '%s' (canonical_id=%s) "
+                "around %s, found %d; skipping.",
+                team_name,
+                team_canonical_id,
+                date_str,
+                len(canonical_ids),
+            )
+            return None
+
+        canonical_id = next(iter(canonical_ids))
+        parent_rows = self.store.conn.execute(
+            """
+            SELECT competition, season, kickoff_utc,
+                   home_team_canonical_id, away_team_canonical_id
+            FROM matches
+            WHERE canonical_id = ?
+            """,
+            [canonical_id],
+        ).fetchall()
+        for comp, year, existing_kickoff, home_id, away_id in parent_rows:
+            if (
+                comp != competition
+                or year != season
+                or home_id is None
+                or away_id is None
+                or (side == "h" and home_id != team_canonical_id)
+                or (side == "a" and away_id != team_canonical_id)
+                or abs(
+                    existing_kickoff - kickoff_utc.replace(tzinfo=None)
+                ) > timedelta(minutes=90)
+            ):
+                logger.warning(
+                    "Canonical match %s has inconsistent fixture identity; skipping",
+                    canonical_id,
+                )
+                return None
+        return canonical_id
 
 
 # ------------------------------------------------------------------

@@ -180,8 +180,10 @@ if __name__ == "__main__":
 
     # Build match contexts
     rows = store.conn.execute("""
-        SELECT canonical_id, home_team_canonical_id, kickoff_utc
-        FROM matches
+        SELECT representative_canonical_id, home_team_canonical_id, kickoff_utc
+        FROM canonical_fixtures
+        WHERE feature_eligible
+          AND representative_canonical_id IS NOT NULL
     """).fetchall()
 
     matches = []

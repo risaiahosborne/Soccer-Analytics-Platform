@@ -8,8 +8,8 @@ Downloads a season CSV from football-data.co.uk and normalizes:
 
 This ingestor now inserts full Match rows into the normalized `matches`
 table. Canonical match IDs are created and managed exclusively by the
-EntityResolver (via id_mappings), ensuring cross‑source consistency.
-Ingestors DO NOT write canonical_id fields directly.
+EntityResolver (via id_mappings), ensuring cross-source consistency. The
+returned canonical ID is persisted on each Match row.
 
 CSV URL pattern:
     https://www.football-data.co.uk/mmz4281/{season}/{league}.csv
@@ -36,12 +36,11 @@ Odds columns:
     AvgC>2.5, AvgC<2.5           Market average closing over/under 2.5
 
 Match identity:
-    Each fixture is assigned a stable `source_id` of the form:
-        fdcsv_{home}_{away}_{YYYYMMDD}
+    New fixture keys include league, season, date, and normalized teams:
+        fdcsv_{league_code}_{season_code}_{YYYYMMDD}_{home}_{away}
 
-    The EntityResolver maps this (source, source_id) to a canonical_id
-    stored in `id_mappings`. The canonical_id is NOT written into the
-    `matches` table; downstream joins use id_mappings instead.
+    Existing keys are reused when the same source fixture is already stored,
+    so re-ingestion updates rather than duplicates the fixture.
 
 Odds snapshots:
     Each CSV row produces up to 16 OddsSnapshot records:
@@ -61,6 +60,7 @@ import io
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import requests
 import pandas as pd
@@ -79,6 +79,15 @@ LEAGUE_CSV_CODES = {
     "Bundesliga": "D1",
     "Serie_A": "I1",
     "Ligue_1": "F1",
+}
+
+LEAGUE_NAMES = {
+    "EPL": "Premier League",
+    "Championship": "Championship",
+    "La_liga": "La Liga",
+    "Bundesliga": "Bundesliga",
+    "Serie_A": "Serie A",
+    "Ligue_1": "Ligue 1",
 }
 
 BASE_URL = "https://www.football-data.co.uk/mmz4281"
@@ -136,6 +145,7 @@ class FootballDataCsvIngestor(Ingestor):
         if league not in LEAGUE_CSV_CODES:
             raise ValueError(f"Unknown league '{league}'")
         self.league = league
+        self.competition = LEAGUE_NAMES[league]
         self.season_start_year = season_start_year
         self.csv_code = LEAGUE_CSV_CODES[league]
         self.season_code = _season_code(season_start_year)
@@ -167,78 +177,108 @@ class FootballDataCsvIngestor(Ingestor):
     # TRANSFORM
     # ----------------------------------------------------------
     def transform(self, raw: pd.DataFrame):
-        teams = []
+        prepared_fixtures = []
+        teams_by_source_id = {}
+        resolutions_by_source_id = {}
+        unresolved_teams = []
         matches = []
         snapshots = []
         xg_records = []
 
-        for _, row in raw.iterrows():
+        for row_index, row in raw.iterrows():
             kickoff_utc = _parse_kickoff(row)
             if kickoff_utc is None:
                 continue
 
-            # Normalize short CSV team names → full canonical names
-            home_name = TEAM_NAME_MAP.get(row["HomeTeam"], row["HomeTeam"])
-            away_name = TEAM_NAME_MAP.get(row["AwayTeam"], row["AwayTeam"])
+            home_name = _canonical_team_name(row["HomeTeam"])
+            away_name = _canonical_team_name(row["AwayTeam"])
+            if home_name is None or away_name is None:
+                unresolved_teams.append(f"row {row_index}: missing home or away team name")
+                continue
 
-            # Build source_ids
             home_source_id = f"{self.season_start_year}_{home_name}"
             away_source_id = f"{self.season_start_year}_{away_name}"
 
-            # Resolve canonical IDs (correct API)
-            home_res = self.resolver.resolve_team(
-                source="football-data.co.uk",
-                source_id=home_source_id,
-                name=home_name,
+            for source_id, name in (
+                (home_source_id, home_name),
+                (away_source_id, away_name),
+            ):
+                if source_id in resolutions_by_source_id:
+                    continue
+                resolution = self.resolver.resolve_team(
+                    source="football-data.co.uk",
+                    source_id=source_id,
+                    name=name,
+                )
+                resolutions_by_source_id[source_id] = resolution
+                if resolution.canonical_id is None:
+                    unresolved_teams.append(f"{source_id} ({name})")
+                    continue
+                teams_by_source_id[source_id] = Team(
+                    canonical_id=resolution.canonical_id,
+                    source="football-data.co.uk",
+                    source_id=source_id,
+                    name=name,
+                )
+
+            prepared_fixtures.append(
+                (
+                    row,
+                    kickoff_utc,
+                    home_name,
+                    away_name,
+                    home_source_id,
+                    away_source_id,
+                )
             )
-            away_res = self.resolver.resolve_team(
-                source="football-data.co.uk",
-                source_id=away_source_id,
-                name=away_name,
+
+        if unresolved_teams:
+            raise ValueError(
+                "Cannot import fixtures until all teams resolve: "
+                + ", ".join(sorted(set(unresolved_teams)))
             )
 
-            # Extract canonical_id strings
-            home_canonical = home_res.canonical_id
-            away_canonical = away_res.canonical_id
+        teams = list(teams_by_source_id.values())
 
-            # Build Team models using ONLY valid schema fields
-            home_team = Team(
-                canonical_id=home_canonical,
-                source="football-data.co.uk",
-                source_id=home_source_id,
-                name=home_name,
-            )
-
-            away_team = Team(
-                canonical_id=away_canonical,
-                source="football-data.co.uk",
-                source_id=away_source_id,
-                name=away_name,
-            )
-
-            teams.append(home_team)
-            teams.append(away_team)
-
+        for (
+            row,
+            kickoff_utc,
+            home_name,
+            away_name,
+            home_source_id,
+            away_source_id,
+        ) in prepared_fixtures:
+            home_canonical = resolutions_by_source_id[home_source_id].canonical_id
+            away_canonical = resolutions_by_source_id[away_source_id].canonical_id
             # ----------------------------------------------------------
             # Match creation
             # ----------------------------------------------------------
-            match_source_id = (
-                f"fdcsv_{normalize_name(home_name)}_"
-                f"{normalize_name(away_name)}_"
-                f"{kickoff_utc.strftime('%Y%m%d')}"
+            match_source_id = _fixture_source_id(
+                self.csv_code,
+                self.season_code,
+                kickoff_utc,
+                home_name,
+                away_name,
             )
-
+            season = f"{self.season_start_year}/{self.season_start_year + 1}"
             match_canonical_id = self.resolver.resolve_match(
                 source=self.source_name,
                 source_id=match_source_id,
+                competition=self.competition,
+                season=season,
+                kickoff_utc=kickoff_utc,
+                home_team_canonical_id=home_canonical,
+                away_team_canonical_id=away_canonical,
+                home_team_source_id=home_source_id,
+                away_team_source_id=away_source_id,
             )
 
             match = Match(
                 canonical_id=match_canonical_id,
                 source=self.source_name,
                 source_id=match_source_id,
-                competition="Premier League",
-                season=f"{self.season_start_year}/{self.season_start_year+1}",
+                competition=self.competition,
+                season=season,
                 kickoff_utc=kickoff_utc,
                 status="finished",
                 home_team_source_id=home_source_id,
@@ -263,25 +303,25 @@ class FootballDataCsvIngestor(Ingestor):
             # ----------------------------------------------------------
             # XG proxy records
             # ----------------------------------------------------------
-            xg_records.append(XGRecord(
-                source=self.source_name,
-                match_canonical_id=match_canonical_id,
-                team_canonical_id=home_canonical,
-                xg=None, npxg=None, xga=None,
-                shots=_safe_int(row.get("HS")),
-                shots_on_target=_safe_int(row.get("HST")),
-                possession_pct=None,
-            ))
-
-            xg_records.append(XGRecord(
-                source=self.source_name,
-                match_canonical_id=match_canonical_id,
-                team_canonical_id=away_canonical,
-                xg=None, npxg=None, xga=None,
-                shots=_safe_int(row.get("AS")),
-                shots_on_target=_safe_int(row.get("AST")),
-                possession_pct=None,
-            ))
+            for team_canonical_id, shots, shots_on_target in (
+                (home_canonical, "HS", "HST"),
+                (away_canonical, "AS", "AST"),
+            ):
+                if team_canonical_id is None:
+                    logger.warning(
+                        "Skipping shot-based xG for unresolved team in fixture %s",
+                        match_source_id,
+                    )
+                    continue
+                xg_records.append(XGRecord(
+                    source=self.source_name,
+                    match_canonical_id=match_canonical_id,
+                    team_canonical_id=team_canonical_id,
+                    xg=None, npxg=None, xga=None,
+                    shots=_safe_int(row.get(shots)),
+                    shots_on_target=_safe_int(row.get(shots_on_target)),
+                    possession_pct=None,
+                ))
 
         return teams, matches, snapshots, xg_records
 
@@ -399,10 +439,12 @@ def _extract_market_snapshots(
 
 
 def _parse_kickoff(row: pd.Series) -> datetime | None:
-    date_str = str(row.get("Date", "")).strip()
-    time_str = str(row.get("Time", "00:00")).strip()
-    if not date_str:
+    date_value = row.get("Date")
+    if pd.isna(date_value):
         return None
+    date_str = str(date_value).strip()
+    time_value = row.get("Time", "00:00")
+    time_str = "00:00" if pd.isna(time_value) else str(time_value).strip()
     try:
         dt = datetime.strptime(f"{date_str} {time_str}", "%d/%m/%y %H:%M")
     except ValueError:
@@ -410,7 +452,31 @@ def _parse_kickoff(row: pd.Series) -> datetime | None:
             dt = datetime.strptime(f"{date_str} {time_str}", "%d/%m/%Y %H:%M")
         except ValueError:
             return None
-    return dt.replace(tzinfo=timezone.utc)
+    return dt.replace(tzinfo=ZoneInfo("Europe/London")).astimezone(timezone.utc)
+
+
+def _canonical_team_name(value: Any) -> str | None:
+    if pd.isna(value):
+        return None
+    name = str(value).strip()
+    if not name:
+        return None
+    return TEAM_NAME_MAP.get(name, name)
+
+
+def _fixture_source_id(
+    league_code: str,
+    season_code: str,
+    kickoff_utc: datetime,
+    home_name: str,
+    away_name: str,
+) -> str:
+    home_key = normalize_name(home_name).replace(" ", "_")
+    away_key = normalize_name(away_name).replace(" ", "_")
+    return (
+        f"fdcsv_{league_code}_{season_code}_{kickoff_utc:%Y%m%d}_"
+        f"{home_key}_{away_key}"
+    )
 
 
 def _safe_int(value: Any) -> int | None:

@@ -134,3 +134,14 @@ odds vs probability scatterplots
 multi‑season selectors
 
 model comparison pages
+
+## 2026-12-01
+
+### [DONE] Logical fixture views and model-row validation
+- [CHANGE] Added `fixture_observations`, `fixture_aliases`, and `canonical_fixtures` views in `DuckDBStore`. They group source observations into logical fixtures without rewriting canonical IDs or child rows.
+- [POLICY] `football-data.org` UTC kickoff is preferred when present; otherwise differing kickoff observations remain unresolved and the fixture is not feature-eligible. Status and scores use consensus values, with disagreements flagged.
+- [CHANGE] Feature and prediction batches, historical form queries, odds/weather feature joins, and the Open-Meteo example now use logical fixtures and preserved aliases.
+- [VERIFY] Read-only validation against the tracked database produced 1,900 logical fixtures from 3,040 match observations. The 2025/2026 feature matrix contained 380 rows with 380 unique fixture IDs.
+- [VERIFY] The current data has 380 groups with same-source duplicate keys and three canonical IDs; these are flagged, not physically merged. There were no score, status, identity, or canonical-ID alias conflicts. Kickoff differences are retained as a flag.
+- [VERIFY] `PYTHONPATH=.:ss_env/SoccerSystem pytest -q tests` passed with 23 tests. The tracked database was opened read-only for validation; no rows or mappings were changed.
+- [FOLLOW-UP] Audit the unmatched child rows (2 xG, 752 odds, and 1 weather row in the read-only alias check) before remapping or quarantining them.

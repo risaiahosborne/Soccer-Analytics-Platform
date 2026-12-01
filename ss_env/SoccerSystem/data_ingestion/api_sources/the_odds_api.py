@@ -19,12 +19,10 @@ The smoke test below defaults to the World Cup, which should have live
 fixtures right now (June 2026) regardless of domestic league season
 timing.
 
-CROSS-SOURCE MATCH LINKING: same approach as the Understat scraper —
-this API gives team names, not stable IDs, and its own event ids are
-unrelated to football-data.org's. So: resolve team names via
-EntityResolver (fuzzy match against canonical_teams), then look for an
-existing canonical match by team-pair + close kickoff time before
-minting a new one.
+CROSS-SOURCE MATCH LINKING: event IDs remain source-local. Odds are linked
+only to a unique existing fixture with matching competition, season,
+ordered canonical teams, and kickoff within 90 minutes. Unmatched events
+are skipped rather than creating orphan odds rows.
 
 CLOSING LINE HEURISTIC: if a snapshot is captured within 1 hour of
 kickoff, it's flagged is_closing=True. This is approximate — true CLV
@@ -58,6 +56,45 @@ _MARKET_MAP = {
     "btts": OddsMarket.BTTS,
 }
 
+_COMPETITION_MAP = {
+    "soccer_epl": "Premier League",
+    "soccer_england_championship": "Championship",
+    "soccer_spain_la_liga": "La Liga",
+    "soccer_germany_bundesliga": "Bundesliga",
+    "soccer_italy_serie_a": "Serie A",
+    "soccer_france_ligue_one": "Ligue 1",
+}
+_SUPPORTED_COMPETITIONS = set(_COMPETITION_MAP.values())
+
+
+def _competition_for_event(event: dict[str, Any]) -> str | None:
+    sport_key = event.get("_sport_key")
+    if sport_key in _COMPETITION_MAP:
+        return _COMPETITION_MAP[sport_key]
+    title = event.get("sport_title")
+    if not title:
+        return None
+    aliases = {
+        "epl": "Premier League",
+        "english premier league": "Premier League",
+        "english championship": "Championship",
+        "la liga": "La Liga",
+        "serie a": "Serie A",
+        "ligue 1": "Ligue 1",
+    }
+    competition = aliases.get(title.strip().casefold(), title.strip())
+    return competition if competition in _SUPPORTED_COMPETITIONS else None
+
+
+def _season_for_kickoff(kickoff: datetime) -> str:
+    kickoff_utc = (
+        kickoff.astimezone(timezone.utc)
+        if kickoff.tzinfo is not None
+        else kickoff.replace(tzinfo=timezone.utc)
+    )
+    start_year = kickoff_utc.year if kickoff_utc.month >= 7 else kickoff_utc.year - 1
+    return f"{start_year}/{start_year + 1}"
+
 
 def _map_selection(market_key: str, outcome_name: str, home_team: str, away_team: str) -> str:
     if market_key == "h2h":
@@ -81,6 +118,7 @@ class TheOddsApiIngestor(Ingestor):
             raise ValueError("api_key is required (set ODDS_API_KEY)")
         self.api_key = api_key
         self.resolver = resolver
+        self._skipped_event_ids: list[str] = []
 
     def fetch(
         self,
@@ -107,6 +145,7 @@ class TheOddsApiIngestor(Ingestor):
 
     def transform(self, raw_records: list[dict[str, Any]], store=None) -> list[OddsSnapshot]:
         out: list[OddsSnapshot] = []
+        self._skipped_event_ids = []
         now = datetime.now(timezone.utc)
 
         for event in raw_records:
@@ -120,11 +159,25 @@ class TheOddsApiIngestor(Ingestor):
             away_canonical = self.resolver.resolve_team(
                 source=self.source_name, source_id=away_team, name=away_team,
             ).canonical_id
+            competition = _competition_for_event(event)
+            season = _season_for_kickoff(commence_time)
 
             match_canonical_id = self._resolve_match_canonical_id(
-                store, home_canonical, away_canonical, commence_time, event["id"]
+                store,
+                home_canonical,
+                away_canonical,
+                commence_time,
+                event["id"],
+                competition,
+                season,
             )
             if match_canonical_id is None:
+                event_id = str(event.get("id", "<unknown>"))
+                self._skipped_event_ids.append(event_id)
+                logger.warning(
+                    "Skipping odds event %s: no unique existing fixture match",
+                    event_id,
+                )
                 continue
 
             hours_to_kickoff = abs((commence_time - now).total_seconds()) / 3600.0
@@ -156,30 +209,41 @@ class TheOddsApiIngestor(Ingestor):
         return out
 
     def _resolve_match_canonical_id(
-        self, store, home_canonical, away_canonical, kickoff, event_id
+        self,
+        store,
+        home_canonical,
+        away_canonical,
+        kickoff,
+        event_id,
+        competition,
+        season,
     ) -> Optional[str]:
-        if home_canonical is None or away_canonical is None:
+        if (
+            store is None
+            or home_canonical is None
+            or away_canonical is None
+            or competition is None
+            or season is None
+        ):
             return None
 
-        if store is not None:
-            row = store.conn.execute(
-                """
-                SELECT m.canonical_id
-                FROM matches m
-                JOIN id_mappings hm ON hm.entity_type = 'team' AND hm.source = m.source
-                                    AND hm.source_id = m.home_team_source_id
-                JOIN id_mappings am ON am.entity_type = 'team' AND am.source = m.source
-                                    AND am.source_id = m.away_team_source_id
-                WHERE hm.canonical_id = ? AND am.canonical_id = ?
-                  AND abs(date_diff('hour', m.kickoff_utc, ?)) <= 12
-                LIMIT 1
-                """,
-                [home_canonical, away_canonical, kickoff],
-            ).fetchone()
-            if row:
-                return row[0]
-
-        return self.resolver.resolve_match(source=self.source_name, source_id=str(event_id))
+        match_canonical_id = self.resolver.resolve_match(
+            source=self.source_name,
+            source_id=str(event_id),
+            competition=competition,
+            season=season,
+            kickoff_utc=kickoff,
+            home_team_canonical_id=home_canonical,
+            away_team_canonical_id=away_canonical,
+            create_if_missing=False,
+        )
+        if match_canonical_id is None:
+            return None
+        exists = store.conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM matches WHERE canonical_id = ?)",
+            [match_canonical_id],
+        ).fetchone()[0]
+        return match_canonical_id if exists else None
 
     def run(self, store, **kwargs) -> IngestionResult:
         """Overridden: transform() needs `store` for the cross-source match lookup."""
@@ -201,6 +265,11 @@ class TheOddsApiIngestor(Ingestor):
 
         stored = 0
         errors: list[str] = []
+        if self._skipped_event_ids:
+            errors.append(
+                "Skipped odds events without a unique existing fixture: "
+                + ", ".join(self._skipped_event_ids)
+            )
         if snapshots:
             try:
                 stored = store.upsert_models(snapshots)

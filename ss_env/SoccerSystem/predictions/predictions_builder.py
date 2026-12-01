@@ -17,6 +17,7 @@ All clarity is upstream. No dashboard logic remains here.
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime
 from typing import Dict, Any
 
@@ -59,7 +60,8 @@ class PredictionsBuilder:
 
         # 4. Build predictions record
         out = {
-            "match_canonical_id": match_canonical_id,
+            "fixture_id": feats.get("fixture_id", match_canonical_id),
+            "match_canonical_id": feats.get("match_canonical_id", match_canonical_id),
             "generated_at": datetime.utcnow().isoformat(),
 
             # model probabilities
@@ -96,11 +98,14 @@ class PredictionsBuilder:
 
         match_ids = self.store.conn.execute(
             """
-            SELECT canonical_id
-            FROM matches
-            WHERE competition = ?
+            SELECT fixture_id
+            FROM canonical_fixtures
+            WHERE lower(trim(competition)) = lower(trim(?))
               AND season = ?
               AND status = 'finished'
+              AND feature_eligible
+              AND home_score IS NOT NULL
+              AND away_score IS NOT NULL
             ORDER BY kickoff_utc
             """,
             [league, season],

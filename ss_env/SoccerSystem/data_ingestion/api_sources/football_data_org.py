@@ -32,7 +32,7 @@ import requests
 
 from ss_env.SoccerSystem.data_ingestion.base import Ingestor, IngestionResult
 from ss_env.SoccerSystem.data_normalization.schemas import Match, MatchStatus, Team
-from ss_env.SoccerSystem.entity_resolution.id_mapper import EntityResolver
+from ss_env.SoccerSystem.entity_resolution.id_mapper import EntityResolver, normalize_name
 
 logger = logging.getLogger(__name__)
 
@@ -115,9 +115,58 @@ class FootballDataOrgIngestor(Ingestor):
 
     def transform(self, raw_records: list[dict[str, Any]]) -> list[Match]: #Made edits to transform to add canonical_id for home and away teams
         self._team_models = []
-        teams_seen: dict[str, str] = {}   # source_id → canonical_id
-        matches_out: list[Match] = []
+        teams_seen: dict[str, str | None] = {}
+        team_names_seen: dict[str, str] = {}
+        unresolved_teams = []
 
+        for raw in raw_records:
+            comp_name = (raw.get("competition") or {}).get("name", "Unknown")
+            home = raw.get("homeTeam") or {}
+            away = raw.get("awayTeam") or {}
+
+            for team in (home, away):
+                tid = team.get("id")
+                team_name = str(team.get("name") or "").strip()
+                if tid is None or not team_name:
+                    unresolved_teams.append(
+                        f"fixture {raw.get('id')}: missing team ID or name"
+                    )
+                    continue
+                tid_str = str(tid)
+                if tid_str in teams_seen:
+                    if normalize_name(team_names_seen[tid_str]) != normalize_name(team_name):
+                        unresolved_teams.append(
+                            f"source team ID {tid_str} has conflicting names "
+                            f"{team_names_seen[tid_str]!r} and {team_name!r}"
+                        )
+                    continue
+
+                team_resolution = self.resolver.resolve_team(
+                    source=self.source_name,
+                    source_id=tid_str,
+                    name=team_name,
+                    league=comp_name,
+                )
+                teams_seen[tid_str] = team_resolution.canonical_id
+                team_names_seen[tid_str] = team_name
+                self._team_models.append(Team(
+                    canonical_id=team_resolution.canonical_id,
+                    source=self.source_name,
+                    source_id=tid_str,
+                    name=team_name,
+                    short_name=team.get("shortName"),
+                    league=comp_name,
+                ))
+                if team_resolution.canonical_id is None:
+                    unresolved_teams.append(f"{tid_str} ({team_name})")
+
+        if unresolved_teams:
+            raise ValueError(
+                "Cannot import fixtures until all teams resolve: "
+                + ", ".join(sorted(set(unresolved_teams)))
+            )
+
+        matches_out: list[Match] = []
         for raw in raw_records:
             comp = raw.get("competition") or {}
             season_info = raw.get("season") or {}
@@ -126,53 +175,38 @@ class FootballDataOrgIngestor(Ingestor):
             score = (raw.get("score") or {}).get("fullTime") or {}
             referees = raw.get("referees") or []
             referee_name = referees[0].get("name") if referees else None
-
-            comp_name = comp.get("name", "Unknown")
-
-            # Resolve both teams, capturing canonical IDs
-            for team in (home, away):
-                tid = team.get("id")
-                if tid is None:
-                    continue
-                tid_str = str(tid)
-                if tid_str in teams_seen:
-                    continue
-
-                team_resolution = self.resolver.resolve_team(
-                    source=self.source_name,
-                    source_id=tid_str,
-                    name=team.get("name", ""),
-                    league=comp_name,
-                )
-                teams_seen[tid_str] = team_resolution.canonical_id  # ← store it
-                self._team_models.append(Team(
-                    canonical_id=team_resolution.canonical_id,
-                    source=self.source_name,
-                    source_id=tid_str,
-                    name=team.get("name", ""),
-                    short_name=team.get("shortName"),
-                    league=comp_name,
-                ))
-
             home_id_str = str(home.get("id"))
             away_id_str = str(away.get("id"))
+            home_canonical_id = teams_seen[home_id_str]
+            away_canonical_id = teams_seen[away_id_str]
+            competition_name = comp.get("name", "Unknown")
+            season = _season_string(season_info)
+            kickoff = datetime.fromisoformat(raw["utcDate"].replace("Z", "+00:00"))
 
             match_canonical_id = self.resolver.resolve_match(
-                source=self.source_name, source_id=str(raw["id"])
+                source=self.source_name,
+                source_id=str(raw["id"]),
+                competition=competition_name,
+                season=season,
+                kickoff_utc=kickoff,
+                home_team_canonical_id=home_canonical_id,
+                away_team_canonical_id=away_canonical_id,
+                home_team_source_id=home_id_str,
+                away_team_source_id=away_id_str,
             )
 
             matches_out.append(Match(
                 canonical_id=match_canonical_id,
                 source=self.source_name,
                 source_id=str(raw["id"]),
-                competition=comp_name,
-                season=_season_string(season_info),
-                kickoff_utc=datetime.fromisoformat(raw["utcDate"].replace("Z", "+00:00")),
+                competition=competition_name,
+                season=season,
+                kickoff_utc=kickoff,
                 status=_STATUS_MAP.get(raw.get("status", ""), MatchStatus.SCHEDULED),
                 home_team_source_id=home_id_str,
                 away_team_source_id=away_id_str,
-                home_team_canonical_id=teams_seen.get(home_id_str),   # ← NEW
-                away_team_canonical_id=teams_seen.get(away_id_str),   # ← NEW
+                home_team_canonical_id=home_canonical_id,
+                away_team_canonical_id=away_canonical_id,
                 home_score=score.get("home"),
                 away_score=score.get("away"),
                 venue_name=raw.get("venue"),

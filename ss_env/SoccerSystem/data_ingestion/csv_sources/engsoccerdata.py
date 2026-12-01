@@ -64,11 +64,6 @@ def make_short_name(full_name: str) -> str:
                  .strip()
     )
 
-def make_team_code(full_name: str) -> str:
-    """Generate a simple 3-letter team code."""
-    return normalize_name(full_name)[:3].upper()
-
-
 class EngSoccerDataIngestor(Ingestor):
     """
     Ingests historical EPL match results from jalapic/engsoccerdata.
@@ -115,9 +110,12 @@ class EngSoccerDataIngestor(Ingestor):
     # TRANSFORM
     # ------------------------------------------------------------
     def transform(self, raw: pd.DataFrame) -> list[Any]:
-        out: list[Any] = []
+        prepared_fixtures = []
+        resolutions_by_source_id = {}
+        teams_by_source_id = {}
+        unresolved_teams = []
 
-        for _, row in raw.iterrows():
+        for row_index, row in raw.iterrows():
             # Parse date
             try:
                 date_str = str(row["Date"]).strip()
@@ -132,66 +130,89 @@ class EngSoccerDataIngestor(Ingestor):
             season_str = f"{season_year}/{season_year + 1}"
 
             # Resolve team names
+            if pd.isna(row["home"]) or pd.isna(row["visitor"]):
+                unresolved_teams.append(f"row {row_index}: missing home or away team name")
+                continue
             home_raw = str(row["home"]).strip()
             away_raw = str(row["visitor"]).strip()
 
             home_name = TEAM_NAME_MAP.get(home_raw, home_raw)
             away_name = TEAM_NAME_MAP.get(away_raw, away_raw)
 
-            # Resolve canonical team IDs
-            home_res = self.resolver.resolve_team(
-                source=self.source_name,
-                source_id=f"engs_{normalize_name(home_name)}",
-                name=home_name,
-                country="England",
-                league="Premier League",
-            )
-            away_res = self.resolver.resolve_team(
-                source=self.source_name,
-                source_id=f"engs_{normalize_name(away_name)}",
-                name=away_name,
-                country="England",
-                league="Premier League",
-            )
+            for name in (home_name, away_name):
+                source_id = f"engs_{normalize_name(name)}"
+                if source_id in resolutions_by_source_id:
+                    continue
+                resolution = self.resolver.resolve_team(
+                    source=self.source_name,
+                    source_id=source_id,
+                    name=name,
+                    country="England",
+                    league="Premier League",
+                )
+                resolutions_by_source_id[source_id] = resolution
+                if resolution.canonical_id is None:
+                    unresolved_teams.append(f"{source_id} ({name})")
+                    continue
+                teams_by_source_id[source_id] = Team(
+                    canonical_id=resolution.canonical_id,
+                    source=self.source_name,
+                    source_id=source_id,
+                    name=name,
+                    short_name=make_short_name(name),
+                    country="England",
+                    league="Premier League",
+                )
 
-            # ------------------------------------------------------------
-            # NEW: Enriched Team metadata (Option A)
-            # ------------------------------------------------------------
-            home_team = Team(
-                canonical_id=home_res.canonical_id,
-                display_name=home_name,
-                short_name=make_short_name(home_name),
-                normalized_name=normalize_name(home_name),
-                country="England",
-                league="Premier League",
-                team_code=make_team_code(home_name),
-                stadium=None,
-                city=None,
-            )
-
-            away_team = Team(
-                canonical_id=away_res.canonical_id,
-                display_name=away_name,
-                short_name=make_short_name(away_name),
-                normalized_name=normalize_name(away_name),
-                country="England",
-                league="Premier League",
-                team_code=make_team_code(away_name),
-                stadium=None,
-                city=None,
+            prepared_fixtures.append(
+                (
+                    row,
+                    kickoff,
+                    date_str,
+                    season_str,
+                    home_raw,
+                    away_raw,
+                    home_name,
+                    away_name,
+                )
             )
 
-            out.append(home_team)
-            out.append(away_team)
+        if unresolved_teams:
+            raise ValueError(
+                "Cannot import fixtures until all teams resolve: "
+                + ", ".join(sorted(set(unresolved_teams)))
+            )
 
+        out: list[Any] = list(teams_by_source_id.values())
+        for (
+            row,
+            kickoff,
+            fixture_date,
+            season_str,
+            home_raw,
+            away_raw,
+            home_name,
+            away_name,
+        ) in prepared_fixtures:
+            home_source_id = f"engs_{normalize_name(home_name)}"
+            away_source_id = f"engs_{normalize_name(away_name)}"
+            home_res = resolutions_by_source_id[home_source_id]
+            away_res = resolutions_by_source_id[away_source_id]
             # ------------------------------------------------------------
             # Match creation
             # ------------------------------------------------------------
-            source_id = f"{home_raw}_{away_raw}_{date_str}".replace(" ", "_")
+            source_id = f"{home_raw}_{away_raw}_{fixture_date}".replace(" ", "_")
 
             match_canonical_id = self.resolver.resolve_match(
                 source=self.source_name,
                 source_id=source_id,
+                competition="Premier League",
+                season=season_str,
+                kickoff_utc=kickoff,
+                home_team_canonical_id=home_res.canonical_id,
+                away_team_canonical_id=away_res.canonical_id,
+                home_team_source_id=home_source_id,
+                away_team_source_id=away_source_id,
             )
 
             home_score = int(row["hgoal"]) if pd.notna(row["hgoal"]) else None
@@ -227,22 +248,40 @@ class EngSoccerDataIngestor(Ingestor):
         except Exception as exc:
             msg = f"fetch() failed: {exc}"
             logger.error(msg)
-            return IngestionResult(self.source_name, 0, 0, [msg])
+            return IngestionResult(
+                source=self.source_name,
+                records_fetched=0,
+                records_stored=0,
+                errors=[msg],
+            )
 
         if not self.validate_raw(raw):
-            return IngestionResult(self.source_name, 0, 0, ["validate_raw() failed"])
+            return IngestionResult(
+                source=self.source_name,
+                records_fetched=0,
+                records_stored=0,
+                errors=["validate_raw() failed"],
+            )
 
         try:
             models = self.transform(raw)
         except Exception as exc:
             msg = f"transform() failed: {exc}"
             logger.error(msg)
-            return IngestionResult(self.source_name, 0, 0, [msg])
+            return IngestionResult(
+                source=self.source_name,
+                records_fetched=len(raw),
+                records_stored=0,
+                errors=[msg],
+            )
 
+        teams = [model for model in models if isinstance(model, Team)]
+        matches = [model for model in models if isinstance(model, Match)]
         stored = 0
         errors: list[str] = []
         try:
-            stored = self.store.upsert_models(models)
+            stored += self.store.upsert_models(teams)
+            stored += self.store.upsert_models(matches)
         except Exception as exc:
             msg = f"store() failed: {exc}"
             logger.error(msg)

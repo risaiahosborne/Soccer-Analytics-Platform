@@ -2,9 +2,9 @@
 Feature engineering module for the soccer prediction system.
 
 This component builds a flat feature dictionary—or a full DataFrame—for any
-match stored in the database. All features are computed strictly from data
-available *before the match kickoff* to prevent data leakage and preserve
-temporal integrity.
+logical fixture in the database. It reads the canonical fixture views so
+multiple source observations contribute one training row. All historical
+features are computed strictly from data available before kickoff.
 
 Typical usage
 
@@ -14,7 +14,7 @@ Typical usage
     store = DuckDBStore("data/soccer_smoketest.duckdb")
     builder = FeatureBuilder(store)
 
-    # Single match
+    # Single fixture by logical ID or a legacy canonical match ID
     features = builder.build(match_canonical_id="abc123")
 
     # Full matrix for all finished matches in a league/season
@@ -55,6 +55,7 @@ class FeatureBuilder:
     # ------------------------------------------------------------------
 
     def build(self, match_canonical_id: str) -> dict[str, Any]:
+        """Build one logical fixture, accepting either its fixture ID or an alias."""
         match = self._get_match(match_canonical_id)
         if match is None:
             logger.warning("Match %s not found", match_canonical_id)
@@ -64,7 +65,11 @@ class FeatureBuilder:
         away_id = match["away_team_canonical_id"]
         kickoff = match["kickoff_utc"]
 
-        features: dict[str, Any] = {"match_canonical_id": match_canonical_id}
+        fixture_id = match["fixture_id"]
+        features: dict[str, Any] = {
+            "fixture_id": fixture_id,
+            "match_canonical_id": match["representative_canonical_id"],
+        }
 
         # --- team metadata ---
         features.update(self._team_metadata(home_id, prefix="home"))
@@ -95,7 +100,7 @@ class FeatureBuilder:
         features.update(self._squad_value(home_id, away_id, kickoff))
 
         # --- odds ---
-        odds = self._odds_features(match_canonical_id)
+        odds = self._odds_features(fixture_id)
         features.update(odds)
 
         # --- implied probabilities ---
@@ -108,7 +113,7 @@ class FeatureBuilder:
         features.update(self._ev_kelly(odds, features))
 
         # --- weather ---
-        features.update(self._weather(match_canonical_id))
+        features.update(self._weather(fixture_id))
 
         # --- context ---
         features.update(self._context(home_id, away_id, kickoff, match))
@@ -137,9 +142,15 @@ class FeatureBuilder:
         """
 
         features: dict[str, Any] = {}
+        fixture = self._get_match(match_canonical_id) if match_canonical_id else None
+        fixture_id = fixture["fixture_id"] if fixture else match_canonical_id
 
         if match_canonical_id:
-            features["match_canonical_id"] = match_canonical_id
+            features["fixture_id"] = fixture_id
+            features["match_canonical_id"] = (
+                fixture["representative_canonical_id"]
+                if fixture else match_canonical_id
+            )
 
         # --- team metadata ---
         features.update(self._team_metadata(home_team_id, prefix="home"))
@@ -184,8 +195,8 @@ class FeatureBuilder:
         features.update(self._squad_value(home_team_id, away_team_id, kickoff))
 
         # --- odds (if any pre-match odds exist) ---
-        if match_canonical_id:
-            odds = self._odds_features(match_canonical_id)
+        if fixture_id:
+            odds = self._odds_features(fixture_id)
         else:
             odds = {}
         features.update(odds)
@@ -200,8 +211,8 @@ class FeatureBuilder:
         features.update(self._ev_kelly(odds, features))
 
         # --- weather (if pre-fetched for this fixture) ---
-        if match_canonical_id:
-            features.update(self._weather(match_canonical_id))
+        if fixture_id:
+            features.update(self._weather(fixture_id))
 
         # --- context (rest days, etc.) ---
         features.update(self._context(home_team_id, away_team_id, kickoff, match={}))
@@ -211,11 +222,14 @@ class FeatureBuilder:
     def build_matrix(self, league: str, season: str) -> pd.DataFrame:
         match_ids = self.con.execute(
             """
-            SELECT canonical_id
-            FROM matches
-            WHERE competition = ?
+            SELECT fixture_id
+            FROM canonical_fixtures
+            WHERE lower(trim(competition)) = lower(trim(?))
               AND season = ?
               AND status = 'finished'
+              AND feature_eligible
+              AND home_score IS NOT NULL
+              AND away_score IS NOT NULL
             ORDER BY kickoff_utc
             """,
             [league, season],
@@ -322,10 +336,13 @@ class FeatureBuilder:
             params = [team_id, before]
             sql = f"""
                 SELECT home_score, away_score
-                FROM matches
+                FROM canonical_fixtures
                 WHERE home_team_canonical_id = ?
                   AND kickoff_utc < ?
                   AND status = 'finished'
+                  AND feature_eligible
+                  AND home_score IS NOT NULL
+                  AND away_score IS NOT NULL
                 ORDER BY kickoff_utc DESC
                 LIMIT {window}
             """
@@ -333,10 +350,13 @@ class FeatureBuilder:
             params = [team_id, before]
             sql = f"""
                 SELECT home_score, away_score
-                FROM matches
+                FROM canonical_fixtures
                 WHERE away_team_canonical_id = ?
                   AND kickoff_utc < ?
                   AND status = 'finished'
+                  AND feature_eligible
+                  AND home_score IS NOT NULL
+                  AND away_score IS NOT NULL
                 ORDER BY kickoff_utc DESC
                 LIMIT {window}
             """
@@ -344,10 +364,13 @@ class FeatureBuilder:
             sql = f"""
                 SELECT home_score, away_score,
                        home_team_canonical_id, away_team_canonical_id
-                FROM matches
+                FROM canonical_fixtures
                 WHERE (home_team_canonical_id = ? OR away_team_canonical_id = ?)
                   AND kickoff_utc < ?
                   AND status = 'finished'
+                  AND feature_eligible
+                  AND home_score IS NOT NULL
+                  AND away_score IS NOT NULL
                 ORDER BY kickoff_utc DESC
                 LIMIT {window}
             """
@@ -431,8 +454,11 @@ class FeatureBuilder:
             f"""
             SELECT home_team_canonical_id, away_team_canonical_id,
                    home_score, away_score
-            FROM matches
+            FROM canonical_fixtures
             WHERE status = 'finished'
+              AND feature_eligible
+              AND home_score IS NOT NULL
+              AND away_score IS NOT NULL
               AND kickoff_utc < ?
               AND (
                     (home_team_canonical_id = ? AND away_team_canonical_id = ?)
@@ -546,11 +572,14 @@ class FeatureBuilder:
         """
         rows = self.con.execute(
             """
-            SELECT market, selection, price_decimal, is_opening, is_closing, captured_at
-            FROM odds_snapshots
-            WHERE match_canonical_id = ?
+            SELECT market, selection, price_decimal, is_opening, is_closing,
+                   captured_at, source, match_canonical_id
+            FROM odds_snapshots odds
+            JOIN fixture_aliases aliases
+              ON aliases.canonical_id = odds.match_canonical_id
+            WHERE aliases.fixture_id = ?
               AND market = '1x2'
-            ORDER BY is_closing DESC, captured_at DESC
+            ORDER BY is_closing DESC, captured_at DESC, source, match_canonical_id
             """,
             [match_canonical_id],
         ).fetchall()
@@ -561,7 +590,7 @@ class FeatureBuilder:
             "odds_closing_1x2_away": None,
         }
 
-        for market, sel, price, is_opening, is_closing, ts in rows:
+        for market, sel, price, is_opening, is_closing, ts, source, alias_id in rows:
             key = f"odds_closing_1x2_{_clean_sel(sel)}"
             if odds_dict.get(key) is None and price is not None:
                 odds_dict[key] = float(price)
@@ -631,9 +660,11 @@ class FeatureBuilder:
     def _weather(self, match_canonical_id: str):
         row = self.con.execute(
             """
-            SELECT *
-            FROM weather_records
-            WHERE match_canonical_id = ?
+            SELECT weather.*
+            FROM weather_records weather
+            JOIN fixture_aliases aliases
+              ON aliases.canonical_id = weather.match_canonical_id
+            WHERE aliases.fixture_id = ?
             ORDER BY ingested_at DESC
             LIMIT 1
             """,
@@ -669,8 +700,9 @@ class FeatureBuilder:
             row = self.con.execute(
                 """
                 SELECT kickoff_utc
-                FROM matches
+                FROM canonical_fixtures
                 WHERE status = 'finished'
+                  AND feature_eligible
                   AND kickoff_utc < ?
                   AND (home_team_canonical_id = ? OR away_team_canonical_id = ?)
                 ORDER BY kickoff_utc DESC
@@ -698,17 +730,27 @@ class FeatureBuilder:
     def _get_match(self, match_canonical_id: str) -> dict | None:
         row = self.con.execute(
             """
-            SELECT *
-            FROM matches
-            WHERE canonical_id = ?
+            SELECT fixtures.*
+            FROM canonical_fixtures fixtures
+            WHERE fixtures.feature_eligible
+              AND (
+                    fixtures.fixture_id = ?
+                 OR EXISTS (
+                        SELECT 1
+                        FROM fixture_aliases aliases
+                        WHERE aliases.fixture_id = fixtures.fixture_id
+                          AND aliases.canonical_id = ?
+                    )
+              )
+            LIMIT 1
             """,
-            [match_canonical_id],
+            [match_canonical_id, match_canonical_id],
         ).fetchone()
 
         if row is None:
             return None
 
-        cols = [c[0] for c in self.con.execute("DESCRIBE matches").fetchall()]
+        cols = [c[0] for c in self.con.execute("DESCRIBE canonical_fixtures").fetchall()]
         match_dict = dict(zip(cols, row))
         return match_dict
 
@@ -734,8 +776,11 @@ if __name__ == "__main__":
 
     seasons = store.conn.execute("""
         SELECT DISTINCT competition, season
-        FROM matches
+        FROM canonical_fixtures
         WHERE status = 'finished'
+          AND feature_eligible
+          AND home_score IS NOT NULL
+          AND away_score IS NOT NULL
         ORDER BY season
     """).fetchall()
 
