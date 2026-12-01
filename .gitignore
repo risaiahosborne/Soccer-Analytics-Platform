@@ -2,3 +2,4 @@
 __pycache__/
 *.pyc
 ss_env/SoccerSystem/ss_env/
+ss_env/SoccerSystem/data/soccer_smoketest.duckdb
